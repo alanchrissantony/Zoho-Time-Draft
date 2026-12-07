@@ -1,4 +1,4 @@
-"""Review app: accept, edit or decline draft time logs before they reach Zoho.
+"""Review app: accept, edit or decline draft time logs before they reach Codemonk One.
 
 Runs on 127.0.0.1 only (`timelog app`, or the launchd agent). Requests must carry an
 allowed Host header (blocks DNS rebinding), and every write needs `X-Timelog: 1`, which a
@@ -16,8 +16,8 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from . import drafts as dr
-from . import zoho_api as zoho
-from .constants import ERROR_CHARS, HOST, INDEX_HTML, PORT, ZOHO_CONSOLE, ZOHO_SCOPES
+from . import one_api as one
+from .constants import ERROR_CHARS, HOST, INDEX_HTML, ONE_COOKIE, ONE_URL, PORT
 
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -45,9 +45,9 @@ def api(fn):
             return JSONResponse({"error": str(exc).strip("'\"")}, status_code=400)
         except dr.Busy as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
-        except zoho.NotConnected as exc:   # the page shows Connect Zoho
+        except one.NotConnected as exc:   # not connected, or the session expired: the page shows Connect
             return JSONResponse({"error": str(exc), "connect": True}, status_code=401)
-        except Exception as exc:  # Zoho / Claude / network
+        except Exception as exc:  # Codemonk One / Claude / network
             return JSONResponse({"error": f"{type(exc).__name__}: {str(exc)[:ERROR_CHARS]}"}, status_code=502)
     return endpoint
 
@@ -61,31 +61,38 @@ def days(request, body):
 def day_detail(request, body):
     day = _day(request)
     data = dr.load_day(day)
-    in_zoho, zoho_error = [], None
+    in_zoho, zoho_error, status = [], None, {}
     try:
-        full = zoho.catalog()
-        names = {p["id"]: p["name"] for p in full}
-        jobs = {j["id"]: j for p in full for j in p["jobs"]}
-        for d in (data or {}).get("drafts", []):
-            d["job_closed"] = bool(d.get("job_id") and d["job_id"] in jobs and not zoho.job_open(jobs[d["job_id"]], day))
-        for log in zoho.fetch_existing_logs(day, zoho.token(), strict=True):
-            in_zoho.append({"project": log.get("projectName") or names.get(str(log.get("projectId")), "?"),
-                            "job": log.get("jobName", "?"), "hours": dr.hhmm(zoho.log_minutes(log)),
-                            "description": log.get("taskName") or log.get("description") or ""})
+        token = one.token()
+        for log in one.fetch_existing_logs(day, token, strict=True):
+            in_zoho.append({"project": log.get("projectName") or "?", "job": log.get("jobName") or "?",
+                            "hours": dr.hhmm(one.log_minutes(log)), "description": log.get("taskName") or ""})
+        if day <= datetime.date.today():
+            status = one.day_status(day, token)
+            full = one.catalog(day)
+            jobs = {j["id"]: j for p in full for j in p["jobs"]}
+            for d in (data or {}).get("drafts", []):   # closed, or no longer open to you on this day
+                d["job_closed"] = bool(d.get("job_id") and not (d["job_id"] in jobs and one.job_open(jobs[d["job_id"]], day)))
+    except one.NotConnected:
+        raise
     except Exception as exc:
         zoho_error = str(exc)[:ERROR_CHARS]
+    # "zoho"/"zoho_error" are what the page reads for "already logged"; they now come from Codemonk One
     return {"date": day.isoformat(), "exists": data is not None,
             "is_today": day == datetime.date.today(), "is_future": day > datetime.date.today(),
             "mark": dr.load_days_file()["marks"].get(day.isoformat()),
-            **(data or dr.empty_day(day)), "zoho": in_zoho, "zoho_error": zoho_error}
+            **(data or dr.empty_day(day)), "zoho": in_zoho, "zoho_error": zoho_error,
+            "loggable": status.get("loggable"), "request_url": one.request_url(day)}
 
 
 def catalog(request, body):
-    """?date=YYYY-MM-DD → only jobs open that day; add all=1 for everything (the form's "Show all jobs")."""
-    projects = zoho.catalog(fresh=request.query_params.get("fresh") == "1")
+    """?date=YYYY-MM-DD (default today) → the jobs One lets you log that day, without closed ones;
+    all=1 keeps the closed ones too (the form's "Show all jobs")."""
     date = request.query_params.get("date")
-    if date and request.query_params.get("all") != "1":
-        projects = zoho.open_catalog(projects, datetime.date.fromisoformat(date))
+    day = datetime.date.fromisoformat(date) if date else datetime.date.today()
+    projects = one.catalog(day, fresh=request.query_params.get("fresh") == "1")
+    if request.query_params.get("all") != "1":
+        projects = one.open_catalog(projects, day)
     return {"projects": projects}
 
 
@@ -101,11 +108,13 @@ def draft_action(request, body):
 
 
 def draft_edit(request, body):
-    return dr.edit_draft(_day(request), request.path_params["id"], body, zoho.catalog())
+    day = _day(request)
+    return dr.edit_draft(day, request.path_params["id"], body, one.catalog(day))
 
 
 def draft_add(request, body):
-    return dr.add_draft(_day(request), body, zoho.catalog())
+    day = _day(request)
+    return dr.add_draft(day, body, one.catalog(day))
 
 
 def accept_all(request, body):
@@ -125,21 +134,20 @@ def mark(request, body):
 
 
 def auth(request, body):
-    """Connected or not, plus what the Connect Zoho form shows."""
-    return {**zoho.auth_status(), "console_url": ZOHO_CONSOLE, "scopes": ZOHO_SCOPES}
+    """Connected or not, plus what the Connect Codemonk One form shows."""
+    return {**one.auth_status(), "url": ONE_URL, "cookie_name": ONE_COOKIE}
 
 
 def auth_connect(request, body):
-    email = zoho.connect(body.get("client_id", ""), body.get("client_secret", ""), body.get("code", ""),
-                         body.get("email", ""))
-    return {"connected": True, "user": email}
+    """{"cookie": the pasted session_token} → checked with One and saved."""
+    return {"connected": True, "user": one.connect(body.get("cookie", ""))}
 
 
 def auth_disconnect(request, body):
-    if zoho.auth_status().get("source") == "env":
-        raise ValueError("These credentials come from ZOHO_* values in your environment, config.env or .env; "
-                         "remove them there")
-    zoho.disconnect()
+    if one.auth_status().get("source") == "env":
+        raise ValueError("This session comes from CODEMONK_ONE_SESSION in your environment, config.env or .env; "
+                         "remove it there")
+    one.disconnect()
     return {"connected": False}
 
 

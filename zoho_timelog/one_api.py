@@ -270,6 +270,12 @@ def day_status(day: datetime.date, tok: str) -> dict:
     raise OneAPIError(f"time-logs: no entry for {day.isoformat()}")
 
 
+def cutover(from_date: datetime.date, to_date: datetime.date, tok: str) -> str | None:
+    """The first day logged in One (YYYY-MM-DD); earlier days were logged in Zoho and can't be changed here."""
+    value = _range(from_date, to_date, tok).get("cutover")
+    return str(value)[:10] if value else None
+
+
 def request_url(day: datetime.date) -> str:
     """One's page for asking HR to add or change time on a day that has closed."""
     return f"{ONE_URL}/timesheet?request={day.isoformat()}"
@@ -322,10 +328,21 @@ def open_catalog(projects: list[dict], day: datetime.date) -> list[dict]:
     return out
 
 
+_TAG_RE = re.compile(r"^\s*\[[^\]]*\]\s*")
+
+
+def _bare(name: str) -> str:
+    """A project name without a leading tag: Zoho's "[Project] Radyus - …" is "Radyus - …" in One."""
+    return _TAG_RE.sub("", name or "").strip().lower()
+
+
 def find_project(projects: list[dict], name: str = "", pid: str = "") -> dict | None:
+    """By id, else by name: exactly (any case), else ignoring a leading [tag] (mappings written for Zoho)."""
     for p in projects:
         if (pid and p["id"] == str(pid)) or (name and p["name"].strip().lower() == name.strip().lower()):
             return p
+    if name and _bare(name):
+        return next((p for p in projects if _bare(p["name"]) == _bare(name)), None)
     return None
 
 
