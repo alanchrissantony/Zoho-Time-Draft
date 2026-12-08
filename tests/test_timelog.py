@@ -790,29 +790,6 @@ class ZohoAuthTest(unittest.TestCase):
         self.assertEqual((zoho.credentials()["source"], zoho.user()), ("env", "env@x.io"))
         self.assertEqual(zoho._redact("failed for env-secret-xyz"), "failed for ***")
 
-    @unittest.skipUnless(__import__("importlib").util.find_spec("httpx"), "needs httpx (uv sync --group dev)")
-    def test_routes(self):
-        from unittest import mock
-        from starlette.testclient import TestClient
-        from zoho_timelog import review_app
-        client = TestClient(review_app.make_app(8765), base_url="http://127.0.0.1:8765")
-        status = client.get("/api/auth").json()
-        self.assertEqual((status["connected"], status["scopes"]), (False, review_app.ZOHO_SCOPES))
-        self.assertEqual(client.get("/api/days").status_code, 401)            # not connected → the page shows the form
-        self.assertTrue(client.get("/api/days").json()["connect"])
-        body = {"client_id": "id", "client_secret": "s", "code": "c"}
-        self.assertEqual(client.post("/api/auth/connect", json=body).status_code, 403)   # no X-Timelog header
-        hdr = {"X-Timelog": "1"}
-        with mock.patch.object(zoho.requests, "post", return_value=self.reply({"error": "invalid_code"})):
-            bad = client.post("/api/auth/connect", json=body, headers=hdr)
-        self.assertEqual(bad.status_code, 400)
-        self.assertIn("expired", bad.json()["error"])
-        with mock.patch.object(zoho.requests, "post", return_value=self.reply({"access_token": "a", "refresh_token": "r"})), \
-                mock.patch.object(zoho.requests, "get", return_value=self.reply({"Email": "me@codemonk.io"})):
-            ok = client.post("/api/auth/connect", json=body, headers=hdr)
-        self.assertEqual(ok.json(), {"connected": True, "user": "me@codemonk.io"})
-        self.assertEqual(client.post("/api/auth/disconnect", headers=hdr).json(), {"connected": False})
-
 
 class DaysOffTest(unittest.TestCase):
     """Leave and holidays from Zoho (fixtures follow the shape of Zoho's documented samples)."""
@@ -881,8 +858,9 @@ class DaysOffTest(unittest.TestCase):
         with mock.patch.object(dr, "zoho_minutes_by_date", return_value={"2026-10-27": 480}), \
                 mock.patch.object(dr, "load_days_file", return_value=days_file), \
                 mock.patch.object(dr, "load_day", return_value=None), \
-                mock.patch.object(zoho, "days_off", return_value=({"2026-10-26": "leave", "2026-10-22": "leave"},
-                                                                  None)) as days_off:
+                mock.patch.object(dr.one, "cutover", return_value=None), \
+                mock.patch.object(dr.one, "days_off", return_value=({"2026-10-26": "leave", "2026-10-22": "leave"},
+                                                                    None)) as days_off:
             rows = {r["date"]: r for r in dr.overview(DAY, token="tok")}
         days_off.assert_called_once_with(DAY - datetime.timedelta(days=14), DAY, "tok")
         pick = lambda d: (rows[d]["state"], rows[d]["off"])
@@ -891,6 +869,15 @@ class DaysOffTest(unittest.TestCase):
         self.assertEqual(pick("2026-10-23"), ("holiday", "you"))
         self.assertEqual(pick("2026-10-27"), ("logged", None))
         self.assertEqual(pick("2026-10-21"), ("missed", None))
+
+        # Days before One's cutover were logged in Zoho and can't be fixed any more: never "missed"
+        with mock.patch.object(dr, "zoho_minutes_by_date", return_value={}), \
+                mock.patch.object(dr, "load_days_file", return_value=days_file), \
+                mock.patch.object(dr, "load_day", return_value=None), \
+                mock.patch.object(dr.one, "cutover", return_value="2026-10-27"), \
+                mock.patch.object(dr.one, "days_off", return_value=({}, None)):
+            rows = {r["date"]: r for r in dr.overview(DAY, token="tok")}
+        self.assertEqual((rows["2026-10-21"]["state"], rows["2026-10-27"]["state"]), ("none", "missed"))
 
 
 class OneAPITest(unittest.TestCase):
@@ -1045,6 +1032,10 @@ class OneAPITest(unittest.TestCase):
         self.assertEqual([j["id"] for p in opened for j in p["jobs"]], ["j1", "j3"])
         job = self.one.find_job(self.one.find_project(projects, name="kawada"), name="development - oct")
         self.assertEqual(job["id"], "j1")
+        # mappings written for Zoho say "[Project] Kawada"; One calls it "Kawada"
+        self.assertEqual(self.one.find_project(projects, name="[Project] Kawada")["id"], "p1")
+        self.assertIsNone(self.one.find_project(projects, name="[Project] Other"))
+        self.assertIsNone(self.one.find_project(projects, name="[AMC]"))
 
     def test_add_timelog(self):
         with self.serve({"/time-logs": {"saved": [{"id": 42, "hours": 1.5}]}}) as req:
@@ -1069,6 +1060,85 @@ class OneAPITest(unittest.TestCase):
         with self.serve({"/time-logs": {}}) as req:
             self.assertIn("15-minute", self.one.add_timelog("j1", DAY, "Did x", "tok", minutes=20)["error"])
         req.assert_not_called()
+
+
+
+class SubmitToOneTest(unittest.TestCase):
+    """Accepting a draft logs only what One doesn't have, and only on a day that is still open."""
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(dr, "DRAFTS_DIR", tmp))
+        self.enterContext(mock.patch.object(dr, "RUN_LOG", tmp / "run.log"))
+        self.enterContext(mock.patch.object(dr, "TIMELOG_DIR", tmp))
+        self.enterContext(mock.patch("builtins.print"))
+        self.draft = dr.new_draft(project="Kawada", project_id="p1", job="Dev", job_id="j1", minutes=90,
+                                  description="Built the importer")
+        dr.update_day(DAY, lambda data: data["drafts"].append(self.draft))
+
+    def run_submit(self, logs=(), loggable=True, result=None):
+        one = dr.one
+        result = result or {"success": True, "log_id": 7, "error": None, "code": None}
+        with self.mock.patch.object(one, "fetch_existing_logs", return_value=list(logs)), \
+                self.mock.patch.object(one, "day_status", return_value={"loggable": loggable}), \
+                self.mock.patch.object(one, "add_timelog", return_value=result) as add:
+            return dr.submit(DAY, self.draft["id"], token="tok"), add
+
+    def test_logs_the_remainder(self):
+        d, add = self.run_submit(logs=[{"jobId": "j1", "hoursInMins": 30}])
+        add.assert_called_once_with("j1", DAY, "Built the importer", "tok", minutes=60, label="Kawada | Dev")
+        self.assertEqual((d["status"], d["logged_minutes"], d["log_id"]), ("submitted", 60, 7))
+
+    def test_already_logged(self):
+        d, add = self.run_submit(logs=[{"jobId": "j1", "hoursInMins": 90}], loggable=False)
+        add.assert_not_called()
+        self.assertEqual(d["status"], "in_zoho")
+
+    def test_closed_day_links_to_a_request(self):
+        d, add = self.run_submit(loggable=False)
+        add.assert_not_called()
+        self.assertEqual(d["status"], "failed")
+        self.assertIn("timesheet?request=2026-10-28", d["error"])
+        # One refusing it (the day closed in between) says the same
+        d, _ = self.run_submit(result={"success": False, "log_id": None, "error": "Closed", "code": 403})
+        self.assertIn("Ask HR", d["error"])
+        d, _ = self.run_submit(result={"success": False, "log_id": None, "error": "Too short", "code": 422})
+        self.assertEqual(d["error"], "Too short")
+
+
+@unittest.skipUnless(__import__("importlib").util.find_spec("httpx"), "needs httpx (uv sync --group dev)")
+class OneRoutesTest(unittest.TestCase):
+    def test_auth_routes(self):
+        from unittest import mock
+        from starlette.testclient import TestClient
+        from zoho_timelog import one_api as one
+        from zoho_timelog import review_app
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(one, "ONE_SESSION_FILE", tmp / "one_session.json"))
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("CODEMONK_ONE_SESSION", None)
+        client = TestClient(review_app.make_app(8765), base_url="http://127.0.0.1:8765")
+        status = client.get("/api/auth").json()
+        self.assertEqual((status["connected"], status["cookie_name"]), (False, "session_token"))
+        self.assertEqual(client.get("/api/days").status_code, 401)            # not connected → the page shows the form
+        self.assertTrue(client.get("/api/days").json()["connect"])
+        self.assertEqual(client.post("/api/auth/connect", json={"cookie": "c"}).status_code, 403)   # no X-Timelog
+        hdr = {"X-Timelog": "1"}
+        expired = mock.Mock(status_code=401, ok=False)
+        with mock.patch.object(one.requests, "request", return_value=expired):
+            bad = client.post("/api/auth/connect", json={"cookie": "c"}, headers=hdr)
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("didn't accept", bad.json()["error"])
+        today = mock.Mock(status_code=200, ok=True, json=mock.Mock(return_value={"employee": {"name": "Test User"}}))
+        with mock.patch.object(one.requests, "request", return_value=today):
+            ok = client.post("/api/auth/connect", json={"cookie": "session_token=c"}, headers=hdr)
+        self.assertEqual(ok.json(), {"connected": True, "user": "Test User"})
+        with mock.patch.object(one.requests, "request", return_value=expired):   # the session expired later
+            res = client.get("/api/day/2026-10-28")
+        self.assertEqual((res.status_code, res.json()["connect"]), (401, True))
+        self.assertEqual(client.post("/api/auth/disconnect", headers=hdr).json(), {"connected": False})
 
 
 if __name__ == "__main__":
