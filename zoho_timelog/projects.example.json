@@ -9,15 +9,15 @@
       "job": "Codemonk Internal Projects (Document Intelligence, Timesheet Automation Bot, HR Bots etc)"
     },
     "codemonk/v-walk": {
-      "project": "[Project] Radyus - Quick Commerce Application",
+      "project": "Radyus - Quick Commerce Application",
       "job": "auto"
     },
     "codemonk/tata-power/image-analytics-based-safety-solution": {
-      "project": "[Project] Tata Power Image Analytics For Site Safety",
+      "project": "Tata Power Image Analytics For Site Safety",
       "job": "auto"
     },
     "codemonk/kawada": {
-      "project": "[Project] Kawada - AI RAG Feature Enhancements",
+      "project": "[AMC] Kawada - RAG application",
       "job": "auto"
     }
   },
@@ -35,7 +35,7 @@
   "meetings": [
     {
       "match": "TATA Power Image Analytics",
-      "project": "[Project] Tata Power Image Analytics For Site Safety",
+      "project": "Tata Power Image Analytics For Site Safety",
       "job": "auto"
     }
   ],

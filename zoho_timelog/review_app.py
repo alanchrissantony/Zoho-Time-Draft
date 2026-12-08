@@ -82,7 +82,8 @@ def day_detail(request, body):
             "is_today": day == datetime.date.today(), "is_future": day > datetime.date.today(),
             "mark": dr.load_days_file()["marks"].get(day.isoformat()),
             **(data or dr.empty_day(day)), "zoho": in_zoho, "zoho_error": zoho_error,
-            "loggable": status.get("loggable"), "request_url": one.request_url(day)}
+            "loggable": status.get("loggable"), "requestable": status.get("requestable"),
+            "day_kind": status.get("kind"), "request_url": one.request_url(day)}
 
 
 def catalog(request, body):
