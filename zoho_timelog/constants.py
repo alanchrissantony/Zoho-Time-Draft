@@ -30,7 +30,8 @@ RUN_LOG       = TIMELOG_DIR / "run.log"
 GEN_LOCK      = TIMELOG_DIR / ".lock"
 SCHED_LOG     = TIMELOG_DIR / "scheduler.log"   # the draft job's output, on every OS
 APP_LOG       = TIMELOG_DIR / "app.log"
-ZOHO_LOG_FILE = Path(os.getenv("LOG_FILE", TIMELOG_DIR / "zoho_submissions.log")).expanduser()  # (env)
+# Every time log sent; the file keeps its Zoho-era name so earlier entries stay in one place
+SUBMISSIONS_LOG = Path(os.getenv("LOG_FILE", TIMELOG_DIR / "zoho_submissions.log")).expanduser()  # (env)
 PROMPT_FILE   = PKG_DIR / "prompts" / "nightly.md"
 INDEX_HTML    = PKG_DIR / "web" / "index.html"
 EXAMPLE_PROJECTS = PKG_DIR / "projects.example.json"
@@ -77,16 +78,16 @@ MEETINGS_TIMEOUT = 180
 MCP_LIST_TIMEOUT = 60     # `claude mcp list` health-checks every server
 GEN_LOCK_STALE   = 3600   # a generation lock older than this is from a crashed run
 
-# ── Zoho ───────────────────────────────────────────────────────────────────────
-ZOHO_DOMAIN  = os.getenv("ZOHO_DOMAIN", "zoho.in")   # (env)
-ZOHO_API     = f"https://people.{ZOHO_DOMAIN}/people/api/timetracker"
-ZOHO_ACCOUNTS = f"https://accounts.{ZOHO_DOMAIN}"
-ZOHO_CONSOLE  = f"https://api-console.{ZOHO_DOMAIN}"   # where you create your Self Client
-ZOHO_TOKEN_FILE = TIMELOG_DIR / "zoho_token.json"      # what Connect Zoho saves
-ZOHO_SCOPES  = "ZOHOPEOPLE.timetracker.ALL,ZOHOPEOPLE.leave.READ,AaaServer.profile.Read"
-ZOHO_TIMEOUT = 30        # seconds per request
-TOKEN_TTL    = 45 * 60   # Zoho access tokens last an hour
-CATALOG_TTL  = 10 * 60   # projects and jobs are re-read after this
+# ── Codemonk One ───────────────────────────────────────────────────────────────
+# Signed in with your browser's session cookie (Microsoft SSO): One has no API tokens.
+ONE_URL          = os.getenv("CODEMONK_ONE_URL", "https://one.codemonk.io").rstrip("/")   # (env)
+ONE_COOKIE       = "session_token"                    # the cookie One's login sets
+ONE_SESSION_FILE = TIMELOG_DIR / "one_session.json"   # what Connect Codemonk One saves
+ONE_TIMEOUT      = 30    # seconds per request
+ONE_STEP_MIN     = 15    # One takes hours in 15-minute steps
+ONE_DAYS_TTL     = 60    # a date range's days and logs are reused for this long (one page load)
+CATALOG_TTL      = 10 * 60   # a day's projects and jobs are re-read after this
+OLD_ZOHO_TOKEN   = TIMELOG_DIR / "zoho_token.json"   # Connect Zoho's saved keys (before 0.2); install deletes it
 
 # ── Message lengths ────────────────────────────────────────────────────────────
 ERROR_CHARS = 300   # error text kept in drafts, API replies and logs

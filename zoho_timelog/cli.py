@@ -1,19 +1,19 @@
-"""Daily Zoho People time logs from your Claude Code activity and Outlook meetings — reviewed first.
+"""Daily Codemonk One time logs from your Claude Code activity and Outlook meetings — reviewed first.
 
 `timelog hook` records each Claude Code prompt in ~/.timelog/YYYY-MM-DD.jsonl. Each morning
-`draft` turns finished days into draft time logs (one per Zoho project+job); you accept, edit or
-decline them in the review app, and only accepted drafts are logged to Zoho.
+`draft` turns finished days into draft time logs (one per project+job); you accept, edit or
+decline them in the review app, and only accepted drafts are logged to Codemonk One.
 
 Usage:
     timelog calc    [DATE]               a day's timeline as JSON (local only, no meetings)
     timelog draft   [DATE]               make drafts; no DATE = finished days without drafts,
                                          then notify about missed days (what the scheduled job runs)
-    timelog accept  DATE (--all | ID…)   log drafts to Zoho without the app
+    timelog accept  DATE (--all | ID…)   log drafts to Codemonk One without the app
     timelog app     [--port N]           run the review app (http://127.0.0.1:8765)
     timelog install                      hook + scheduled jobs (launchd, Task Scheduler or systemd)
     timelog uninstall                    remove them again (your data in ~/.timelog stays)
     timelog doctor                       check the setup and say what to fix
-    timelog login                        connect Zoho with your own Self Client (also in the review app)
+    timelog login                        connect Codemonk One with your session cookie (also in the app)
     timelog status                       today's capture, drafts, missed days
     timelog hook                         the Claude Code hook (reads the prompt event on stdin)
 From a checkout, `python -m zoho_timelog …` is the same.
@@ -33,10 +33,10 @@ from pathlib import Path
 
 from . import drafts as dr
 from . import scheduler
-from . import zoho_api as zoho
+from . import one_api as one
 from .constants import (APP_LOG, APP_URL, CLAUDE_SETTINGS, CONFIG_FILE, DRAFTS_DIR, EXAMPLE_CONFIG,
                         EXAMPLE_PROJECTS, HOST, MCP_LIST_TIMEOUT, MISSED_WINDOW, NOTE_CHARS, OLD_HOOK_FILE,
-                        OLD_MCP_NAME, PORT, PROJECTS_FILE, TIMELOG_DIR, ZOHO_CONSOLE, ZOHO_SCOPES)
+                        OLD_MCP_NAME, OLD_ZOHO_TOKEN, ONE_COOKIE, ONE_URL, PORT, PROJECTS_FILE, TIMELOG_DIR)
 from .oscompat import IS_MAC, IS_WINDOWS, run
 from .sources import claude_cmd, load_activity, load_mapping
 
@@ -61,7 +61,7 @@ def cmd_draft(args) -> None:
             data = dr.generate_day(day)
         except dr.Busy as exc:
             sys.exit(str(exc))
-        except Exception as exc:  # one bad day (Zoho down, auth) shouldn't stop the others
+        except Exception as exc:  # one bad day (One down, auth) shouldn't stop the others
             dr._append_log(f"\n## {day}  drafts FAILED {datetime.datetime.now():%Y-%m-%d %H:%M}\n- {exc}")
             continue
         print(f"{day}: {len(data['drafts'])} draft(s), {len(data['not_counted'])} not counted")
@@ -74,7 +74,7 @@ def cmd_draft(args) -> None:
     try:
         rows = [r for r in reversed(dr.overview(today)) if r["state"] != "today"]
     except Exception as exc:
-        dr.notify(f"Couldn't check Zoho for missed days: {str(exc)[:NOTE_CHARS]}")
+        dr.notify(f"Couldn't check Codemonk One for missed days: {str(exc)[:NOTE_CHARS]}")
         return
     missed = [datetime.date.fromisoformat(r["date"]) for r in rows if r["state"] == "missed"]
     review_days = [datetime.date.fromisoformat(r["date"]) for r in rows if r["open"]]
@@ -210,6 +210,11 @@ def cmd_install(args) -> None:
     if run([*claude_cmd(), "mcp", "get", OLD_MCP_NAME], capture_output=True).returncode == 0:
         run([*claude_cmd(), "mcp", "remove", "--scope", "user", OLD_MCP_NAME], capture_output=True)
         print(f"Removed old MCP server '{OLD_MCP_NAME}'")
+    # Time goes to Codemonk One now: don't leave the Zoho Self Client's secret and refresh token lying around
+    if OLD_ZOHO_TOKEN.exists():
+        OLD_ZOHO_TOKEN.unlink()
+        print(f"Deleted the old Zoho connection ({OLD_ZOHO_TOKEN}); you can also delete the Self Client "
+              "in the Zoho API Console")
 
     # Background jobs: the draft job and the review app
     failed = False
@@ -223,8 +228,8 @@ def cmd_install(args) -> None:
         print(f"Couldn't schedule the jobs: {exc}")
         failed = True
 
-    if not zoho.auth_status()["connected"]:
-        print(f"Next: connect Zoho in the review app, {APP_URL} (or run: timelog login)")
+    if not one.auth_status()["connected"]:
+        print(f"Next: connect Codemonk One in the review app, {APP_URL} (or run: timelog login)")
         if not failed:
             webbrowser.open(APP_URL)
     if IS_MAC and not shutil.which("terminal-notifier"):
@@ -235,24 +240,19 @@ def cmd_install(args) -> None:
 
 
 def cmd_login(args) -> None:
-    """Connect Zoho from the terminal: the same as the review app's Connect Zoho form."""
+    """Connect Codemonk One from the terminal: the same as the review app's Connect form."""
     import getpass
-    if zoho.auth_status().get("source") == "env":
-        print("Note: ZOHO_* values in your environment, config.env or .env take precedence over this connection.")
-    print(f"1. Open {ZOHO_CONSOLE}, choose Self Client (create one if asked), and on its Client Secret tab copy\n"
-          f"   the Client ID and Client Secret.\n"
-          f"2. On the Generate Code tab, paste this scope, choose 10 minutes, type any description and press Create:\n"
-          f"   {ZOHO_SCOPES}\n")
-    client_id = input("Client ID: ")
-    client_secret = getpass.getpass("Client Secret (not shown): ")
-    code = input("Code: ")
+    if one.auth_status().get("source") == "env":
+        print("Note: CODEMONK_ONE_SESSION in your environment, config.env or .env takes precedence over this.")
+    print(f"1. Sign in at {ONE_URL} with Microsoft.\n"
+          f"2. Open the browser's developer tools → Application (Safari/Firefox: Storage) → Cookies → {ONE_URL}\n"
+          f"   and copy the value of {ONE_COOKIE}.\n"
+          f"   When the session expires the app asks for a new one: repeat these steps.\n")
     try:
-        email = zoho.connect(client_id, client_secret, code)
+        name = one.connect(getpass.getpass(f"{ONE_COOKIE} (not shown): "))
     except ValueError as exc:
-        if "email" not in str(exc):
-            sys.exit(str(exc))
-        email = zoho.connect(client_id, client_secret, input("New code: "), input("Your Zoho email: "))
-    print(f"Connected as {email}.")
+        sys.exit(str(exc))
+    print(f"Connected as {name}.")
 
 
 def cmd_uninstall(args) -> None:
@@ -305,19 +305,19 @@ def cmd_doctor(args) -> None:
         app_ok = False
     check(app_ok, f"review app answers at {APP_URL}", f"the review app isn't answering at {APP_URL}: see {APP_LOG}")
 
-    try:
-        zoho.token()
-        zoho_error = None
+    today = datetime.date.today()
+    try:   # a real call: a saved cookie may have expired
+        off, note = one.days_off(today - datetime.timedelta(days=MISSED_WINDOW), today, one.token())
+        one_error = None
     except RuntimeError as exc:   # NotConnected included
-        zoho_error = str(exc)
-    status = zoho.auth_status()
-    source = "ZOHO_* values in env/config.env/.env" if status.get("source") == "env" else "Connect Zoho"
-    check(zoho_error is None, f"Zoho: signed in as {status.get('user') or '?'} ({source})", f"Zoho: {zoho_error}")
-    if zoho_error is None:
-        today = datetime.date.today()
-        off, note = zoho.days_off(today - datetime.timedelta(days=MISSED_WINDOW), today, zoho.token())
-        check(note is None, f"Zoho leave and holidays readable ({len(off)} day(s) off in the last {MISSED_WINDOW} days)",
-              note or "")
+        off, note, one_error = {}, None, str(exc)
+    status = one.auth_status()
+    source = "CODEMONK_ONE_SESSION in env/config.env/.env" if status.get("source") == "env" else "Connect Codemonk One"
+    check(one_error is None, f"Codemonk One: signed in as {status.get('user') or '?'} ({source})",
+          f"Codemonk One: {one_error}")
+    if one_error is None:
+        check(note is None, f"Codemonk One leave and holidays readable ({len(off)} day(s) off in the last "
+              f"{MISSED_WINDOW} days)", note or "")
 
     if os.getenv("TIMELOG_MEETINGS", "1") == "0":
         print("     Outlook meetings are off (TIMELOG_MEETINGS=0)")
@@ -356,11 +356,11 @@ def cmd_status(args) -> None:
     try:
         rows = dr.overview(today)
     except Exception as exc:
-        print(f"Zoho check failed: {exc}")
+        print(f"Codemonk One check failed: {exc}")
         return
     missed = [r["date"] for r in rows if r["state"] == "missed"]
     review = [f"{r['date']} ({r['open']})" for r in rows if r["open"]]
-    off = [f"{r['date']} ({r['state']}{', from Zoho' if r['off'] == 'zoho' else ''})" for r in rows if r["off"]]
+    off = [f"{r['date']} ({r['state']}{', from Codemonk One' if r['off'] == 'zoho' else ''})" for r in rows if r["off"]]
     print(f"Leave and holidays: {', '.join(off) or 'none'}")
     print(f"Missed weekdays: {', '.join(missed) or 'none'}")
     print(f"Drafts to review: {', '.join(review) or 'none'}")
@@ -395,7 +395,7 @@ def main() -> None:
     p = sub.add_parser("draft", help="make drafts and check for missed days")
     p.add_argument("date", nargs="?", help="YYYY-MM-DD to (re)generate one day; default: finished days without drafts")
     p.set_defaults(func=cmd_draft)
-    p = sub.add_parser("accept", help="log drafts to Zoho")
+    p = sub.add_parser("accept", help="log drafts to Codemonk One")
     p.add_argument("date", help="YYYY-MM-DD")
     p.add_argument("ids", nargs="*", help="draft ids (see ~/.timelog/drafts/DATE.json)")
     p.add_argument("--all", action="store_true", help="every open draft of the day")
@@ -406,7 +406,7 @@ def main() -> None:
     sub.add_parser("install", help="install the hook and the scheduled jobs").set_defaults(func=cmd_install)
     sub.add_parser("uninstall", help="remove the hook and the scheduled jobs").set_defaults(func=cmd_uninstall)
     sub.add_parser("doctor", help="check the setup and say what to fix").set_defaults(func=cmd_doctor)
-    sub.add_parser("login", help="connect Zoho from the terminal (same as the review app)").set_defaults(func=cmd_login)
+    sub.add_parser("login", help="connect Codemonk One from the terminal (same as the review app)").set_defaults(func=cmd_login)
     sub.add_parser("status", help="show today's capture, drafts and missed days").set_defaults(func=cmd_status)
     sub.add_parser("hook", help="Claude Code prompt hook (reads the event on stdin)").set_defaults(func=cmd_hook)
     args = parser.parse_args()

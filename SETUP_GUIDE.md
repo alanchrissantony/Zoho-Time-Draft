@@ -1,6 +1,6 @@
 # Setup Guide
 
-Three parts: install, connect Zoho, test. Works on macOS, Windows and Linux.
+Three parts: install, connect Codemonk One, test. Works on macOS, Windows and Linux.
 
 You need: [Claude Code](https://docs.claude.com/en/docs/claude-code) installed and logged in with your claude.ai
 account, and `git`.
@@ -42,14 +42,14 @@ It can be run again safely (do that after every `uv tool upgrade zoho-timelog`).
 - registers `timelog hook` as a `UserPromptSubmit` hook in `~/.claude/settings.json`, keeping your other
   settings (backed up to `settings.json.bak`). An old `~/.claude/hooks/timelog.sh` from earlier installs
   becomes a forwarder to it, so sessions that were already open keep being recorded
-- seeds `~/.timelog/projects.json` (repo → Zoho project mapping), `~/.timelog/config.env` (optional settings)
+- seeds `~/.timelog/projects.json` (repo → project mapping), `~/.timelog/config.env` (optional settings)
   and `~/.timelog/days.json` (missed days are checked from 14 days before install)
 - schedules two jobs for your user: launchd on macOS, Task Scheduler on Windows, systemd on Linux
   (without systemd, e.g. WSL, it prints the crontab lines to add instead)
   - the **draft job**: at login, 10:00 and 15:00 (catching up after sleep), it makes drafts for finished days
     and notifies you about missed weekdays
   - the **review app** at http://127.0.0.1:8765, started at login and restarted if it stops
-- opens the review app, to connect Zoho (Part 2)
+- opens the review app, to connect Codemonk One (Part 2)
 
 `timelog doctor` checks the whole setup and says what to fix. `timelog uninstall` removes the hook and
 the jobs (your data in `~/.timelog` stays).
@@ -58,35 +58,29 @@ On macOS, `brew install terminal-notifier` makes clicking a notification open th
 
 ---
 
-## Part 2 — Connect Zoho
+## Part 2 — Connect Codemonk One
 
-Time is logged as you, through your **own** Zoho API client (a "Self Client"). Nobody else's keys are
-involved, and yours stay on your computer (`~/.timelog/zoho_token.json`, readable only by you).
+Time is logged as you, with your own Codemonk One sign-in. Codemonk One has no API keys, so the tool
+uses your browser session: the `session_token` cookie. It stays on your computer
+(`~/.timelog/one_session.json`, readable only by you).
 
-The review app shows a **Connect Zoho** form the first time (or run `timelog login` in a terminal):
+The review app shows a **Connect Codemonk One** form the first time (or run `timelog login` in a terminal):
 
-1. Open the [Zoho API Console](https://api-console.zoho.in) and choose **Self Client** (create one if
-   asked). On its **Client Secret** tab, copy the **Client ID** and **Client Secret** into the form.
-2. On the **Generate Code** tab, paste this scope, choose **10 minutes**, type any description and press
-   **Create**:
-   ```
-   ZOHOPEOPLE.timetracker.ALL,ZOHOPEOPLE.leave.READ,AaaServer.profile.Read
-   ```
-3. Copy the code Zoho shows into the form's **Code** field and press **Connect**.
+1. Open [one.codemonk.io](https://one.codemonk.io) and sign in with Microsoft.
+2. Open the browser's developer tools (**⌥⌘I** on a Mac, **F12** on Windows or Linux), then
+   **Application** (Firefox and Safari: **Storage**) → **Cookies** → `https://one.codemonk.io`.
+3. Copy the value of **`session_token`**, paste it into the form and press **Connect**.
 
-The app exchanges the code for a long-lived token and reads your Zoho email; the header then shows
-"Zoho: you@company.com". **Disconnect** there forgets the connection.
+The app checks it with Codemonk One; the header then shows "Codemonk One: your name". **Disconnect**
+there forgets it. Treat the cookie like a password: it signs in as you until it expires.
 
 If it goes wrong:
-- *"That code has expired or was already used"*: a code works once, within the time you chose. Generate a
-  new one.
-- *"Zoho doesn't recognise that Client ID"* / *"Client Secret doesn't match"*: copy both again from the
-  Client Secret tab.
-- *"Zoho didn't share your email"*: type your Zoho email in the form and connect with a new code.
-- Your Zoho account isn't on zoho.in: set `ZOHO_DOMAIN=zoho.com` (or `zoho.eu`, `zoho.com.au`, …) in
-  `~/.timelog/config.env`, then use that domain's API console.
-- Reads fail with `9003 Wrong value given for user parameter`: the email isn't the one on your Zoho People
-  profile. Disconnect and connect again, typing the right email.
+- *"Codemonk One didn't accept that cookie"*: copy the value again (the whole value, nothing else), or
+  sign out and in again at one.codemonk.io and copy the new one. Pasting `session_token=…` also works.
+- *"Your Codemonk One session has expired"* (later on): sessions end after a while, or when you sign out
+  of One. Sign in again and paste the new cookie; your drafts are kept.
+- *"This day has closed in Codemonk One"*: One only takes today and yesterday. For older days use the
+  **Request a change** link on that day (HR approves it).
 
 ---
 
@@ -98,18 +92,16 @@ timelog status               # today's capture, drafts to review, missed weekday
 timelog draft 2026-11-04     # a preview of one day's drafts (use today's date)
 ```
 
-Then open http://127.0.0.1:8765. Nothing is logged to Zoho until you press **Accept** there.
+Then open http://127.0.0.1:8765. Nothing is logged to Codemonk One until you press **Accept** there.
 
 ---
 
-## For developers: credentials in `.env`
+## For developers: the session in `.env`
 
-`ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `ZOHO_REFRESH_TOKEN` and `ZOHO_USER` (your Zoho email) in the
-environment, `~/.timelog/config.env` or a checkout's `.env` take precedence over Connect Zoho. The
-easiest way to get a refresh token is `timelog login` once, then copy it from `~/.timelog/zoho_token.json`.
-Or exchange a Self Client code directly:
+`CODEMONK_ONE_SESSION` (the `session_token` value) in the environment, `~/.timelog/config.env` or a
+checkout's `.env` takes precedence over Connect Codemonk One. `CODEMONK_ONE_URL` points the tool at
+another Codemonk One server. To check a cookie by hand:
 
 ```bash
-curl -X POST "https://accounts.zoho.in/oauth/v2/token" \
-  -d "code=YOUR_CODE&client_id=YOUR_CLIENT_ID&client_secret=YOUR_CLIENT_SECRET&grant_type=authorization_code"
+curl -b "session_token=YOUR_VALUE" https://one.codemonk.io/api/me/time-logs/summary
 ```

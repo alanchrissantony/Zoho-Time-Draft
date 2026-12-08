@@ -1,10 +1,13 @@
-"""Daily time-log drafts: combine a day's activity, review it, then log it to Zoho.
+"""Daily time-log drafts: combine a day's activity, review it, then log it to Codemonk One.
 
-    generate_day(day)   sources → minute timeline → one draft per Zoho project+job
+    generate_day(day)   sources → minute timeline → one draft per project+job
                         (Claude picks 'auto' jobs and writes descriptions)
-                        → ~/.timelog/drafts/DATE.json, nothing sent to Zoho
-    submit(day, id)     logs one accepted draft (only the time Zoho doesn't already have)
-    missed_days(...)    weekdays with nothing in Zoho → notify()
+                        → ~/.timelog/drafts/DATE.json, nothing sent to One
+    submit(day, id)     logs one accepted draft (only the time One doesn't already have)
+    missed_days(...)    weekdays with nothing logged → notify()
+
+Drafts keep the keys `zoho_minutes` and status `in_zoho` (time already logged) so files saved by
+earlier versions still load; they now mean "already in Codemonk One".
 
 The review app (review_app.py) and the CLI (cli.py) are thin layers over these.
 """
@@ -20,13 +23,13 @@ import uuid
 from pathlib import Path
 
 from . import oscompat
-from . import zoho_api as zoho
+from . import one_api as one
 from .constants import (APP_URL, BACKLOG_DAYS, DAY_MINUTES, DAYS_FILE, DRAFTS_DIR, ERROR_CHARS, GAP_MIN,
-                       GEN_LOCK, GEN_LOCK_STALE, MARKS, MAX_PROMPTS, MISSED_WINDOW, NOTE_CHARS, OPEN,
+                       GEN_LOCK, GEN_LOCK_STALE, MARKS, MAX_PROMPTS, MISSED_WINDOW, NOTE_CHARS, ONE_STEP_MIN, OPEN,
                        PROMPT_FILE, ROUND_MIN, RUN_LOG, TAIL_MIN, TIMELOG_DIR)
 from .sources import (CLAUDE_ERRORS, day_bounds, git_commits, load_activity, load_mapping, outlook_meetings,
                      run_claude)
-from .zoho_api import find_job, find_project, log_minutes, open_catalog
+from .one_api import find_job, find_project, log_minutes, open_catalog
 
 
 # ── Time math (pure) ───────────────────────────────────────────────────────────
@@ -199,7 +202,7 @@ def similar(new: str, existing: str) -> bool:
 
 
 def zoho_minutes(logs: list[dict], job_id: str) -> int:
-    """Minutes Zoho already has for a job in these logs."""
+    """Minutes Codemonk One already has for a job in these logs."""
     return sum(log_minutes(log) for log in logs if str(log.get("jobId")) == str(job_id))
 
 
@@ -209,7 +212,7 @@ def group_items(g: dict) -> list[str]:
 
 
 def build_drafts(timeline: dict, catalog: list[dict], answers: dict, zoho_logs: list[dict]) -> tuple[list, list]:
-    """Turn timeline groups into drafts (merged per Zoho job) plus a not-counted list.
+    """Turn timeline groups into drafts (merged per job) plus a not-counted list.
 
     answers: {"entries": {gid: {job, description}}, "buckets": {gid: {personal, project, job, description}}},
     keyed by the ids given to Claude (the group's position, see claude_payload).
@@ -236,7 +239,7 @@ def build_drafts(timeline: dict, catalog: list[dict], answers: dict, zoho_logs: 
         job = find_job(project, name=job_name)
         error = None
         if not project:
-            error = f"Project '{project_name}' not found in Zoho"
+            error = f"Project '{project_name}' isn't open to you in Codemonk One on this day"
         elif not job:
             error = "Pick a job" + (f" ('{job_name}' not found)" if job_name else "")
         key = job["id"] if job else f"nojob|{project_name}|{gid}"
@@ -382,7 +385,7 @@ def replaceable(d: dict) -> bool:
 def merge_regenerated(old: dict, new: dict) -> dict:
     kept = [d for d in old["drafts"] if not replaceable(d)]
     # A job you declined or are still editing isn't offered again; a submitted job is re-checked
-    # against Zoho by the new draft itself (it becomes in_zoho or shows the remainder).
+    # against Codemonk One by the new draft itself (it becomes in_zoho or shows the remainder).
     blocked = {d["job_id"] for d in kept if d["job_id"] and d["status"] in ("declined", "pending", "failed")}
     counted = old.get("counted", [])
     return {**new,
@@ -427,8 +430,8 @@ def generate_day(day: datetime.date) -> dict:
         meetings, note = outlook_meetings(day)
         notes = [note] if note else []
         timeline = build_timeline(day, load_activity(day), meetings, mapping)
-        token = zoho.token()
-        catalog = zoho.catalog()
+        token = one.token()
+        catalog = one.catalog(day)   # the jobs One lets you log on this day
         answers: dict = {"entries": {}, "buckets": {}}
         if timeline["groups"]:
             try:
@@ -436,7 +439,7 @@ def generate_day(day: datetime.date) -> dict:
             except CLAUDE_ERRORS as exc:
                 notes.append(f"Claude couldn't choose jobs or write descriptions ({str(exc)[:NOTE_CHARS]}). "
                              "Fill them in, or regenerate later.")
-        drafts, not_counted = build_drafts(timeline, catalog, answers, zoho.fetch_existing_logs(day, token, strict=True))
+        drafts, not_counted = build_drafts(timeline, catalog, answers, one.fetch_existing_logs(day, token, strict=True))
         new = {**empty_day(day), "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
                "notes": notes, "drafts": drafts, "not_counted": not_counted}
         with day_lock(day):
@@ -458,6 +461,8 @@ def _form(catalog: list[dict], fields: dict) -> tuple[dict, dict, int]:
     minutes = parse_hhmm(fields.get("hours", ""))
     if minutes <= 0:
         raise ValueError("Hours must be more than 0")
+    if minutes % ONE_STEP_MIN:
+        raise ValueError(f"Use {ONE_STEP_MIN}-minute steps, like 01:15 or 01:30 (Codemonk One only takes those)")
     return project, job, minutes
 
 
@@ -509,8 +514,13 @@ def set_status(day: datetime.date, draft_id: str, status: str) -> dict:
     return update_day(day, change)
 
 
+def closed_error(day: datetime.date) -> str:
+    return f"This day has closed in Codemonk One. Ask HR to add it: {one.request_url(day)}"
+
+
 def submit(day: datetime.date, draft_id: str, token: str | None = None) -> dict:
-    """Log one draft to Zoho. Logs only what Zoho doesn't already have for that job and day."""
+    """Log one draft to Codemonk One. Logs only what One doesn't already have for that job and day.
+    Only open days (today and yesterday) can be written; a closed day fails with the request link."""
     with day_lock(day):
         data = load_day(day) or empty_day(day)
         d = find_draft(data, draft_id)
@@ -520,20 +530,23 @@ def submit(day: datetime.date, draft_id: str, token: str | None = None) -> dict:
             raise ValueError("Pick a project and a job first (Edit)")
         if not d["description"].strip():
             raise ValueError("Add a description first (Edit)")
-        token = token or zoho.token()
-        logs = zoho.fetch_existing_logs(day, token, strict=True)
+        token = token or one.token()
+        logs = one.fetch_existing_logs(day, token, strict=True)
         d["zoho_minutes"] = zoho_minutes(logs, d["job_id"])
         remaining = d["minutes"] - d["zoho_minutes"]
         if remaining <= 0:
             d.update(status="in_zoho", error=None)
+        elif not one.day_status(day, token)["loggable"]:
+            d.update(status="failed", error=closed_error(day))
         else:
-            res = zoho.add_timelog(d["job_id"], day, d["description"], token, project_id=d["project_id"],
-                                   hours=hhmm(remaining), label=f"{d['project']} | {d['job']}")
+            res = one.add_timelog(d["job_id"], day, d["description"], token, minutes=remaining,
+                                  label=f"{d['project']} | {d['job']}")
             if res["success"]:
                 d.update(status="submitted", error=None, logged_minutes=remaining, log_id=res["log_id"],
                          submitted_at=datetime.datetime.now().isoformat(timespec="seconds"))
             else:
-                d.update(status="failed", error=res["error"][:ERROR_CHARS])
+                error = closed_error(day) if res["code"] == 403 else res["error"]
+                d.update(status="failed", error=error[:ERROR_CHARS])
         _write_json(day_path(day), data)
     log_action(day, d)
     return d
@@ -541,7 +554,7 @@ def submit(day: datetime.date, draft_id: str, token: str | None = None) -> dict:
 
 def accept_all(day: datetime.date) -> list[dict]:
     data = load_day(day) or empty_day(day)
-    token = zoho.token()
+    token = one.token()
     results = []
     for d in [d for d in data["drafts"] if d["status"] in OPEN]:
         try:
@@ -580,7 +593,7 @@ def set_mark(day: datetime.date, mark: str | None) -> dict:
 
 def missed_days(today: datetime.date, logged: dict[str, int], marks: dict, since: str | None,
                 window: int = MISSED_WINDOW) -> list[datetime.date]:
-    """Weekdays in the window before today with no Zoho minutes, not marked, not before `since`."""
+    """Weekdays in the window before today with nothing logged, not marked, not before `since`."""
     out = []
     for back in range(window, 0, -1):
         d = today - datetime.timedelta(days=back)
@@ -592,7 +605,7 @@ def missed_days(today: datetime.date, logged: dict[str, int], marks: dict, since
 
 
 def zoho_minutes_by_date(today: datetime.date, token: str, window: int = MISSED_WINDOW) -> dict[str, int]:
-    logs = zoho.fetch_logs_range(today - datetime.timedelta(days=window), today, token, strict=True)
+    logs = one.fetch_logs_range(today - datetime.timedelta(days=window), today, token, strict=True)
     by_date: dict[str, int] = {}
     for log in logs:
         key = str(log.get("workDate", ""))[:10]
@@ -603,15 +616,18 @@ def zoho_minutes_by_date(today: datetime.date, token: str, window: int = MISSED_
 def overview(today: datetime.date, token: str | None = None) -> list[dict]:
     """The last MISSED_WINDOW days plus today, newest first, for the app's day list.
 
-    Leave and holidays come from Zoho as well as from your own marks; yours win. A row's "off" says
-    where its leave/holiday came from ("zoho" or "you").
+    Leave and holidays come from Codemonk One as well as from your own marks; yours win. A row's "off"
+    says where its leave/holiday came from ("zoho", meaning One, or "you"). Days before One's cutover
+    were logged in Zoho and can't be changed any more, so they're never reported as missed.
     """
     days_file = load_days_file()
-    token = token or zoho.token()
+    token = token or one.token()
+    start = today - datetime.timedelta(days=MISSED_WINDOW)
     logged = zoho_minutes_by_date(today, token)
-    zoho_off, _ = zoho.days_off(today - datetime.timedelta(days=MISSED_WINDOW), today, token)
+    zoho_off, _ = one.days_off(start, today, token)
     marks = {**zoho_off, **days_file["marks"]}
-    missed = set(missed_days(today, logged, marks, days_file["since"]))
+    since = max(filter(None, (days_file["since"], one.cutover(start, today, token))), default=None)
+    missed = set(missed_days(today, logged, marks, since))
     rows = []
     for back in range(0, MISSED_WINDOW + 1):
         d = today - datetime.timedelta(days=back)
@@ -659,7 +675,7 @@ def notification_text(missed: list[datetime.date], to_review: int) -> str | None
 def notify(message: str, open_date: datetime.date | None = None) -> None:
     """Desktop notification; where the OS allows, a click opens the review app on that date."""
     url = APP_URL + (f"/#{open_date.isoformat()}" if open_date else "/")
-    oscompat.notify("Zoho time log", message, url)
+    oscompat.notify("Time log", message, url)
 
 
 def write_run_log(data: dict) -> None:
