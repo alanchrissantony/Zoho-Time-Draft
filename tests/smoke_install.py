@@ -123,7 +123,11 @@ def main() -> int:
         gui = run(["launchctl", "print", f"gui/{os.getuid()}"])
         note(f"GUI session gui/{os.getuid()}: {'present' if gui.returncode == 0 else 'missing'}")
         annotate("notice", "GUI session", f"gui/{os.getuid()} {'present' if gui.returncode == 0 else 'missing'}")
+    old_zoho = TIMELOG_DIR / "zoho_token.json"   # an upgrade from 0.1: the Zoho keys must not stay behind
+    old_zoho.parent.mkdir(parents=True, exist_ok=True)
+    old_zoho.write_text('{"refresh_token": "fake"}', encoding="utf-8")
     installed = run(["timelog", "install"])
+    check(not old_zoho.exists(), "install deleted the old Zoho connection file")
     jobs = jobs_present()
     if WINDOWS:   # proves Task Scheduler accepted the generated XML for a non-admin task
         for name, ok in jobs.items():

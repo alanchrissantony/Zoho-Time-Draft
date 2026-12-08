@@ -36,7 +36,7 @@ from . import scheduler
 from . import one_api as one
 from .constants import (APP_LOG, APP_URL, CLAUDE_SETTINGS, CONFIG_FILE, DRAFTS_DIR, EXAMPLE_CONFIG,
                         EXAMPLE_PROJECTS, HOST, MCP_LIST_TIMEOUT, MISSED_WINDOW, NOTE_CHARS, OLD_HOOK_FILE,
-                        OLD_MCP_NAME, ONE_COOKIE, ONE_URL, PORT, PROJECTS_FILE, TIMELOG_DIR)
+                        OLD_MCP_NAME, OLD_ZOHO_TOKEN, ONE_COOKIE, ONE_URL, PORT, PROJECTS_FILE, TIMELOG_DIR)
 from .oscompat import IS_MAC, IS_WINDOWS, run
 from .sources import claude_cmd, load_activity, load_mapping
 
@@ -210,6 +210,11 @@ def cmd_install(args) -> None:
     if run([*claude_cmd(), "mcp", "get", OLD_MCP_NAME], capture_output=True).returncode == 0:
         run([*claude_cmd(), "mcp", "remove", "--scope", "user", OLD_MCP_NAME], capture_output=True)
         print(f"Removed old MCP server '{OLD_MCP_NAME}'")
+    # Time goes to Codemonk One now: don't leave the Zoho Self Client's secret and refresh token lying around
+    if OLD_ZOHO_TOKEN.exists():
+        OLD_ZOHO_TOKEN.unlink()
+        print(f"Deleted the old Zoho connection ({OLD_ZOHO_TOKEN}); you can also delete the Self Client "
+              "in the Zoho API Console")
 
     # Background jobs: the draft job and the review app
     failed = False
