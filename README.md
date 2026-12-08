@@ -72,6 +72,9 @@ uv tool upgrade zoho-timelog
 timelog install        # safe to re-run; picks up any change to the hook or jobs
 ```
 
+From 0.1 (Zoho): after `timelog install`, the review app asks you to **Connect Codemonk One**. Install deletes
+the old Zoho connection (`~/.timelog/zoho_token.json`); your drafts, marks and logs stay.
+
 ### Uninstall
 
 ```bash
@@ -233,7 +236,6 @@ Restart the app afterwards (`timelog install` does it).
 | `zoho_timelog/sources.py` | Activity sources: Claude Code prompts, Outlook meetings, git; headless Claude |
 | `zoho_timelog/review_app.py` + `web/index.html` | Review app |
 | `zoho_timelog/one_api.py` | The Codemonk One layer: your session cookie, the day's jobs, logs, days off, open/closed days, add a log |
-| `zoho_timelog/zoho_api.py` | The old Zoho People layer, no longer used (removed in the next release) |
 | `zoho_timelog/prompts/nightly.md` | Instructions for the job choice, descriptions and suggestions |
 | `zoho_timelog/projects.example.json`, `config.example.env` | Seeds for `~/.timelog/projects.json` and `config.env` |
 | `zoho_timelog/scheduler.py` | Scheduled jobs: launchd (macOS), Task Scheduler (Windows), systemd (Linux) |

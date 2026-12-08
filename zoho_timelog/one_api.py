@@ -4,9 +4,8 @@ Auth is your browser session: sign in to One with Microsoft, copy the `session_t
 paste it into Connect Codemonk One (or `timelog login`). One has no API tokens, and the session
 isn't renewed by using it, so a 401 means "paste a new cookie" (NotConnected).
 
-Same shapes as zoho_api, so the draft job and the review app can switch over: the job catalog
-(One's eligible jobs for a day), time logs normalised to the keys drafts.py reads, full days off,
-and adding a time log. Only days that are still open (today and yesterday) can be written; an older
+It gives the draft job and the review app the job catalog (One's eligible jobs for a day), time
+logs normalised to the keys drafts.py reads (the ones Zoho used), full days off, and adding a time log. Only days that are still open (today and yesterday) can be written; an older
 day needs a request to HR in One (request_url).
 """
 
@@ -21,7 +20,7 @@ import requests
 
 from . import oscompat
 from .constants import (CATALOG_TTL, ERROR_CHARS, NOTE_CHARS, ONE_COOKIE, ONE_DAYS_TTL, ONE_SESSION_FILE, ONE_STEP_MIN,
-                        ONE_TIMEOUT, ONE_URL, ZOHO_LOG_FILE)
+                        ONE_TIMEOUT, ONE_URL, SUBMISSIONS_LOG)
 
 API = f"{ONE_URL}/api/me"
 
@@ -357,8 +356,8 @@ def find_job(project: dict | None, name: str = "", jid: str = "") -> dict | None
 
 def _log_locally(work_date: datetime.date, what: str, minutes: int, description: str) -> None:
     try:
-        ZOHO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(ZOHO_LOG_FILE, "a", encoding="utf-8") as f:
+        SUBMISSIONS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(SUBMISSIONS_LOG, "a", encoding="utf-8") as f:
             f.write(f"{work_date.isoformat()} | {what} | {minutes // 60:02d}:{minutes % 60:02d} | {description}\n")
     except OSError:
         pass
