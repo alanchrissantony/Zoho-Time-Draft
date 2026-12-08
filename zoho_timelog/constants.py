@@ -88,6 +88,15 @@ ZOHO_TIMEOUT = 30        # seconds per request
 TOKEN_TTL    = 45 * 60   # Zoho access tokens last an hour
 CATALOG_TTL  = 10 * 60   # projects and jobs are re-read after this
 
+# ── Codemonk One ───────────────────────────────────────────────────────────────
+# Signed in with your browser's session cookie (Microsoft SSO): One has no API tokens.
+ONE_URL          = os.getenv("CODEMONK_ONE_URL", "https://one.codemonk.io").rstrip("/")   # (env)
+ONE_COOKIE       = "session_token"                    # the cookie One's login sets
+ONE_SESSION_FILE = TIMELOG_DIR / "one_session.json"   # what Connect Codemonk One saves
+ONE_TIMEOUT      = 30    # seconds per request
+ONE_STEP_MIN     = 15    # One takes hours in 15-minute steps
+ONE_DAYS_TTL     = 60    # a date range's days and logs are reused for this long (one page load)
+
 # ── Message lengths ────────────────────────────────────────────────────────────
 ERROR_CHARS = 300   # error text kept in drafts, API replies and logs
 NOTE_CHARS  = 150   # error text inside a sentence (draft notes, notifications)

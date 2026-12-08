@@ -893,5 +893,183 @@ class DaysOffTest(unittest.TestCase):
         self.assertEqual(pick("2026-10-21"), ("missed", None))
 
 
+class OneAPITest(unittest.TestCase):
+    """Codemonk One: pasted session cookie, eligible jobs, logs, days off, adding a log.
+    Fixtures follow the shapes One returned on 2026-12-07 (values made up)."""
+    LOG = {"id": 11, "time_log_id": "150544000000000011", "work_date": "2026-10-27", "hours": 1.5,
+           "notes": "Did x", "notes_display": "Did x", "job_id": "j1", "job_name": "Development - Oct",
+           "project_id": "p1", "project_name": "Kawada", "project_code": None, "is_presales": False,
+           "source": "zoho", "request_id": None, "editable": False, "deletable": False, "closed": None}
+    RANGE = {"start": "2026-10-24", "end": "2026-10-28", "today": "2026-10-28", "cutover": "2026-10-27",
+             "window_start": "2026-10-27", "open_start": "2026-10-27", "target": 8.0, "cap": 12.0,
+             "pending_request_days": [], "logs": [LOG],
+             "days": [
+                 {"date": "2026-10-24", "total": 0.0, "kind": "zoho", "leave": None},              # Saturday
+                 {"date": "2026-10-25", "total": 0.0, "kind": "off", "leave": None},               # Sunday
+                 {"date": "2026-10-26", "total": 0.0, "kind": "zoho",
+                  "leave": {"type": "Earned Leave", "status": "Approved", "half_day": False}},
+                 {"date": "2026-10-27", "total": 1.5, "kind": "under", "loggable": True, "closes": "2026-10-28",
+                  "leave": {"type": "Casual Leave", "status": "Approved", "half_day": True}},
+                 {"date": "2026-10-28", "total": 0.0, "kind": "off", "loggable": True, "closes": "2026-10-29",
+                  "requestable": False, "leave": None},                                             # a holiday
+             ]}
+    JOBS = {"date": "2026-10-28", "jobs": [
+        {"job_id": "j1", "job_name": "Development - Oct ", "project_id": "p1", "project_name": "Kawada",
+         "project_code": "KWD", "client_name": "Kawada Inc", "is_presales": False, "job_closed": False,
+         "personal": True},
+        {"job_id": "j2", "job_name": "Old work", "project_id": "p1", "project_name": "Kawada",
+         "project_code": "KWD", "client_name": "Kawada Inc", "is_presales": False, "job_closed": True,
+         "personal": True},
+        {"job_id": "j3", "job_name": "Internal Projects", "project_id": "p2", "project_name": "Internal",
+         "project_code": None, "client_name": None, "is_presales": False, "job_closed": False, "personal": False},
+    ]}
+
+    def setUp(self):
+        from unittest import mock
+        from zoho_timelog import one_api as one
+        self.one, self.mock = one, mock
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.file = tmp / "one_session.json"
+        self.enterContext(mock.patch.object(one, "ONE_SESSION_FILE", self.file))
+        self.enterContext(mock.patch.object(one, "ZOHO_LOG_FILE", tmp / "submissions.log"))
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("CODEMONK_ONE_SESSION", None)
+        one.disconnect()   # clears the caches too
+
+    def reply(self, status=200, body=None):
+        return self.mock.Mock(status_code=status, ok=status < 400, json=self.mock.Mock(return_value=body or {}))
+
+    def serve(self, routes):
+        """Patch requests.request: routes maps a path under /api/me to a reply (or an exception)."""
+        def request(method, url, **kw):
+            body = routes[url.split("/api/me", 1)[1]]
+            if isinstance(body, Exception):
+                raise body
+            return body if isinstance(body, self.mock.Mock) else self.reply(body=body)
+        return self.mock.patch.object(self.one.requests, "request", side_effect=request)
+
+    def test_parse_cookie(self):
+        p = self.one.parse_cookie
+        self.assertEqual(p("  abc123 \n"), "abc123")
+        self.assertEqual(p("session_token=abc123"), "abc123")
+        self.assertEqual(p('Cookie: theme=dark; session_token="abc123"; x=1'), "abc123")
+        self.assertEqual(p("other=abc123"), "abc123")
+        self.assertRaisesRegex(ValueError, "no session_token", p, "a=1; b=2")
+
+    def test_not_connected(self):
+        self.assertEqual(self.one.auth_status(), {"connected": False})
+        self.assertRaises(self.one.NotConnected, self.one.token)
+
+    def test_connect_checks_and_saves_the_cookie(self):
+        today = {"employee": {"employee_id": "CM0001", "name": "Test User"}, "jobs": []}
+        with self.serve({"/time-logs/today": today}) as req:
+            self.assertEqual(self.one.connect(" session_token=abc123 "), "Test User")
+        self.assertEqual(req.call_args.kwargs["cookies"], {"session_token": "abc123"})
+        saved = json.loads(self.file.read_text())
+        self.assertEqual((saved["cookie"], saved["user"], saved["employee_id"]), ("abc123", "Test User", "CM0001"))
+        if os.name == "posix":
+            self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.one.auth_status(), {"connected": True, "user": "Test User", "source": "file"})
+        self.assertEqual(self.one.token(), "abc123")
+        self.assertEqual(self.one._redact("sent session_token=abc123 and abc123"), "sent session_token=*** and ***")
+        self.assertTrue(self.one.disconnect())
+        self.assertEqual(self.one.auth_status(), {"connected": False})
+
+    def test_connect_errors_say_what_to_do(self):
+        self.assertRaisesRegex(ValueError, "Paste the session_token", self.one.connect, "  ")
+        with self.serve({"/time-logs/today": self.reply(401, {"detail": "Authentication required"})}):
+            self.assertRaisesRegex(ValueError, "didn't accept that cookie", self.one.connect, "bad")
+        with self.serve({"/time-logs/today": self.one.requests.ConnectionError("offline")}):
+            self.assertRaisesRegex(ValueError, "Couldn't check", self.one.connect, "abc")
+        self.assertFalse(self.file.exists())
+
+    def test_env_wins_over_the_file(self):
+        self.file.write_text(json.dumps({"cookie": "from-file", "user": "File"}))
+        self.assertEqual(self.one.credentials()["source"], "file")
+        os.environ["CODEMONK_ONE_SESSION"] = "session_token=from-env"
+        self.assertEqual((self.one.credentials()["source"], self.one.token()), ("env", "from-env"))
+
+    def test_expired_session_is_not_connected(self):
+        expired = self.reply(401, {"detail": "Authentication required"})
+        with self.serve({"/time-logs": expired, "/time-logs/eligible-jobs": expired}):
+            self.assertRaisesRegex(self.one.NotConnected, "expired", self.one.fetch_logs_range, DAY, DAY, "tok")
+            self.assertRaises(self.one.NotConnected, self.one.days_off, DAY, DAY, "tok")
+            os.environ["CODEMONK_ONE_SESSION"] = "tok"
+            self.assertRaises(self.one.NotConnected, self.one.catalog, DAY)
+
+    def test_logs_are_normalised_for_drafts(self):
+        with self.serve({"/time-logs": self.RANGE}) as req:
+            logs = self.one.fetch_logs_range(DAY - datetime.timedelta(days=4), DAY, "tok", strict=True)
+            self.one.fetch_existing_logs(DAY, "tok")
+        self.assertEqual(req.call_args_list[0].kwargs["params"], {"start": "2026-10-24", "end": "2026-10-28"})
+        log = logs[0]
+        self.assertEqual((log["jobId"], log["jobName"], log["projectName"], log["taskName"], log["workDate"]),
+                         ("j1", "Development - Oct", "Kawada", "Did x", "2026-10-27"))
+        self.assertEqual((self.one.log_minutes(log), dr.zoho_minutes(logs, "j1")), (90, 90))
+
+    def test_read_errors(self):
+        import contextlib, io
+        with self.serve({"/time-logs": self.reply(500, {"detail": "Server error"})}):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(self.one.fetch_logs_range(DAY, DAY, "tok"), [])
+            self.assertIn("Server error", err.getvalue())
+            self.assertRaisesRegex(self.one.OneAPIError, "Server error", self.one.fetch_logs_range, DAY, DAY, "tok", True)
+            off, note = self.one.days_off(DAY, DAY, "tok")
+        self.assertEqual(off, {})
+        self.assertIn("not read from Codemonk One", note)
+
+    def test_days_off_and_day_status(self):
+        start = DAY - datetime.timedelta(days=4)
+        with self.serve({"/time-logs": self.RANGE}) as req:
+            off, note = self.one.days_off(start, DAY, "tok")
+            self.one.fetch_logs_range(start, DAY, "tok")
+            self.assertEqual(req.call_count, 1)   # one call per range per page load
+        # full-day leave counts, a half day doesn't; an "off" weekday is a holiday, a weekend isn't
+        self.assertEqual((off, note), ({"2026-10-26": "leave", "2026-10-28": "holiday"}, None))
+        with self.serve({"/time-logs": {**self.RANGE, "days": self.RANGE["days"][3:4]}}):
+            status = self.one.day_status(DAY - datetime.timedelta(days=1), "tok")
+        self.assertEqual(status, {"loggable": True, "requestable": False, "closes": "2026-10-28", "kind": "under"})
+        self.assertEqual(self.one.request_url(DAY), "https://one.codemonk.io/timesheet?request=2026-10-28")
+
+    def test_catalog_groups_eligible_jobs(self):
+        os.environ["CODEMONK_ONE_SESSION"] = "tok"
+        with self.serve({"/time-logs/eligible-jobs": self.JOBS}) as req:
+            projects = self.one.catalog(DAY)
+            self.one.catalog(DAY)
+        self.assertEqual(req.call_count, 1)   # cached per day
+        self.assertEqual(req.call_args.kwargs["params"], {"work_date": "2026-10-28"})
+        self.assertEqual([(p["id"], p["name"], [j["id"] for j in p["jobs"]]) for p in projects],
+                         [("p1", "Kawada", ["j1", "j2"]), ("p2", "Internal", ["j3"])])
+        self.assertEqual(projects[0]["client"], "Kawada Inc")
+        opened = self.one.open_catalog(projects, DAY)
+        self.assertEqual([j["id"] for p in opened for j in p["jobs"]], ["j1", "j3"])
+        job = self.one.find_job(self.one.find_project(projects, name="kawada"), name="development - oct")
+        self.assertEqual(job["id"], "j1")
+
+    def test_add_timelog(self):
+        with self.serve({"/time-logs": {"saved": [{"id": 42, "hours": 1.5}]}}) as req:
+            res = self.one.add_timelog("j1", DAY, " Did x ", "tok", minutes=90, label="Kawada | Dev")
+        self.assertEqual(res, {"success": True, "log_id": 42, "error": None, "code": None})
+        self.assertEqual(req.call_args.args[0], "POST")
+        self.assertEqual(req.call_args.kwargs["json"],
+                         {"entries": [{"job_id": "j1", "hours": 1.5, "notes": "Did x"}], "work_date": "2026-10-28"})
+        with self.mock.patch.object(self.one.datetime, "date", wraps=datetime.date) as date, \
+                self.serve({"/time-logs": {"saved": []}}) as req:
+            date.today.return_value = DAY
+            self.one.add_timelog("j1", DAY, "Did x", "tok", minutes=15)
+        self.assertIsNone(req.call_args.kwargs["json"]["work_date"])   # today goes as null, like One's own app
+
+        closed = self.reply(403, {"detail": {"message": "This day has closed.", "field": "work_date"}})
+        with self.serve({"/time-logs": closed}):
+            res = self.one.add_timelog("j1", DAY, "Did x", "tok", minutes=60)
+        self.assertEqual((res["success"], res["code"], res["error"]), (False, 403, "This day has closed."))
+        with self.serve({"/time-logs": self.reply(422, {"detail": [{"loc": ["body", "entries", 0, "notes"],
+                                                                     "msg": "too short"}]})}):
+            self.assertIn("entries.0.notes: too short", self.one.add_timelog("j1", DAY, "x", "tok", minutes=60)["error"])
+        with self.serve({"/time-logs": {}}) as req:
+            self.assertIn("15-minute", self.one.add_timelog("j1", DAY, "Did x", "tok", minutes=20)["error"])
+        req.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
