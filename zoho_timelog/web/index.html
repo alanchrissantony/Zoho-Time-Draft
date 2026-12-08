@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zoho Time Log</title>
+<title>Time Log</title>
 <style>
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --text: #1c2330; --muted: #667085; --line: #e3e6eb;
@@ -135,7 +135,8 @@
 
   [hidden] { display: none !important; }   /* main is display: grid, which would beat the attribute */
   header .end { display: flex; align-items: center; gap: 12px; }
-  .zoho { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .account { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .note a { color: inherit; font-weight: 600; }
   button.link { font: inherit; color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; }
   #connect { max-width: 640px; margin: 24px auto; }
   @media (max-width: 760px) { #connect { margin: 16px; } }
@@ -150,8 +151,8 @@
 </head>
 <body>
 <header>
-  <div><h1>Zoho time log</h1><div class="sub" id="sub">Review drafts before they reach Zoho</div></div>
-  <div class="end"><span class="zoho" id="zoho"></span><button class="btn" id="refresh" title="Reload">Reload</button></div>
+  <div><h1>Time log</h1><div class="sub" id="sub">Review drafts before they reach Codemonk One</div></div>
+  <div class="end"><span class="account" id="account"></span><button class="btn" id="refresh" title="Reload">Reload</button></div>
 </header>
 <section class="card" id="connect" hidden></section>
 <main>
@@ -164,7 +165,7 @@
 "use strict";
 const STATE_LABEL = { missed: "missed", review: "to review", logged: "logged", leave: "leave", holiday: "holiday",
                       weekend: "weekend", today: "today", none: "" };
-const STATUS_LABEL = { pending: "pending", declined: "declined", submitted: "logged", failed: "failed", in_zoho: "in Zoho" };
+const STATUS_LABEL = { pending: "pending", declined: "declined", submitted: "logged", failed: "failed", in_zoho: "already logged" };
 let days = [], selected = null, catalogs = {}, busy = false;
 
 // ── helpers ──
@@ -191,7 +192,7 @@ async function api(method, path, body) {
                                   body: body === undefined ? undefined : JSON.stringify(body) });
   let data = {};
   try { data = await res.json(); } catch { /* non-JSON error */ }
-  if (res.status === 401 && data.connect) loadAuth().catch(() => {});   // shows Connect Zoho
+  if (res.status === 401 && data.connect) loadAuth().catch(() => {});   // not connected or expired: shows Connect Codemonk One
   if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
   return data;
 }
@@ -206,9 +207,9 @@ async function withBusy(btn, label, fn) {
   busy = true; const old = btn.textContent; btn.disabled = true; btn.textContent = label;
   try { await fn(); } catch (e) { toast(e.message); } finally { busy = false; btn.disabled = false; btn.textContent = old; }
 }
-// Projects and jobs open on `date` (not completed, within their dates), or every job with all=true.
+// The projects and jobs Codemonk One lets you log on `date`; all=true keeps closed jobs too.
 async function loadCatalog(date, all) {
-  const key = all ? "all" : date;
+  const key = (all ? "all:" : "") + date;
   if (!catalogs[key]) catalogs[key] = (await api("GET", `/api/catalog?date=${date}${all ? "&all=1" : ""}`)).projects;
   return catalogs[key];
 }
@@ -222,7 +223,7 @@ async function loadDays() {
     const hours = d.zoho_minutes ? hhmm(d.zoho_minutes) : d.open ? `${d.open} draft${d.open > 1 ? "s" : ""}` : "";
     nav.append(h("button", { class: "day" + (d.date === selected ? " sel" : ""), onclick: () => select(d.date) },
       h("span", {}, h("span", { class: "d" }, shortDate(d.date)), h("span", { class: "w" }, d.weekday)),
-      h("span", { class: "r" }, hours ? h("span", { class: "h", title: d.zoho_minutes ? "Logged in Zoho" : "" }, hours) : null,
+      h("span", { class: "r" }, hours ? h("span", { class: "h", title: d.zoho_minutes ? "Logged in Codemonk One" : "" }, hours) : null,
         STATE_LABEL[d.state] ? h("span", { class: "chip " + d.state }, STATE_LABEL[d.state]) : null)));
   }
   const missed = days.filter(d => d.state === "missed").length, open = days.reduce((a, d) => a + d.open, 0);
@@ -251,34 +252,49 @@ async function render() {
   const ready = open.filter(d => d.job_id && d.description);
   const zohoMin = day.zoho.reduce((a, z) => a + toMin(z.hours), 0);
   const row = days.find(d => d.date === day.date);
+  // Only today and yesterday can be written to Codemonk One; older days need a request to HR there.
+  const closed = day.loggable === false && !day.is_future;
+  const closedNote = !closed ? null : day.day_kind === "zoho"
+    ? h("div", { class: "note" }, "This day is from before Codemonk One and was logged in Zoho. It can't be " +
+        "changed any more, so these drafts can only be declined.")
+    : h("div", { class: "note" }, "This day has closed in Codemonk One, so drafts can't be logged from here. ",
+        day.requestable ? h("a", { href: day.request_url, target: "_blank", rel: "noopener" }, "Request a change in Codemonk One")
+          : "It's outside the window for requests.", day.requestable ? " (HR approves it)." : "");
 
   const genBtn = h("button", { class: "btn", disabled: day.is_future,
     onclick: e => withBusy(e.target, "Working… (about a minute)", async () => {
       await api("POST", `/api/day/${day.date}/regenerate`); toast("Drafts updated"); await refresh(); }) },
     day.exists ? "Regenerate" : "Generate drafts");
-  const acceptAll = h("button", { class: "btn primary", disabled: !ready.length,
-    onclick: e => withBusy(e.target, "Logging…", async () => {
-      const r = await api("POST", `/api/day/${day.date}/accept-all`);
-      const ok = r.results.filter(x => x.status === "submitted" || x.status === "in_zoho").length;
-      toast(`${ok} of ${r.results.length} logged`); await refresh(); }) },
-    `Accept all (${ready.length})`);
+  const acceptAll = closed
+    ? h("button", { class: "btn danger", disabled: !open.length,
+        onclick: e => withBusy(e.target, "Declining…", async () => {
+          for (const d of open) await api("POST", `/api/day/${day.date}/draft/${d.id}/decline`);
+          toast(`${open.length} declined`); await refresh(); }) },
+        `Decline all (${open.length})`)
+    : h("button", { class: "btn primary", disabled: !ready.length,
+        onclick: e => withBusy(e.target, "Logging…", async () => {
+          const r = await api("POST", `/api/day/${day.date}/accept-all`);
+          const ok = r.results.filter(x => x.status === "submitted" || x.status === "in_zoho").length;
+          toast(`${ok} of ${r.results.length} logged`); await refresh(); }) },
+        `Accept all (${ready.length})`);
   const markSel = h("select", { "aria-label": "Mark day", style: "width:auto",
     onchange: async e => { try { await api("POST", `/api/day/${day.date}/mark`, { mark: e.target.value || null });
       toast(e.target.value ? `Marked as ${e.target.value}` : "Mark cleared"); await refresh(); } catch (err) { toast(err.message); } } },
     h("option", { value: "" }, day.mark ? "Clear mark" : "Mark day as…"),
     h("option", { value: "leave", selected: day.mark === "leave" }, "Leave"),
     h("option", { value: "holiday", selected: day.mark === "holiday" }, "Holiday"));
-  // Leave or a holiday booked in Zoho: shown, not editable here (change it in Zoho)
+  // Leave or a holiday from Codemonk One: shown, not editable here (change it in One)
   const offInZoho = row && row.off === "zoho"
-    ? h("span", { class: "chip " + row.state }, `${row.state === "holiday" ? "Holiday" : "Leave"} in Zoho`) : null;
+    ? h("span", { class: "chip " + row.state }, `${row.state === "holiday" ? "Holiday" : "Leave"} in Codemonk One`) : null;
 
   const list = h("div");
   box.replaceChildren(...[
     h("div", { class: "titlebar" }, h("h2", {}, fmtDate(day.date)),
       row && STATE_LABEL[row.state] ? h("span", { class: "chip " + row.state }, STATE_LABEL[row.state]) : null),
     h("div", { class: "summary" },
-      `In Zoho ${hhmm(zohoMin)} · Open drafts ${hhmm(open.reduce((a, d) => a + d.minutes, 0))}`,
+      `Logged ${hhmm(zohoMin)} · Open drafts ${hhmm(open.reduce((a, d) => a + d.minutes, 0))}`,
       day.generated_at ? ` · drafted ${new Date(day.generated_at).toLocaleString()}` : ""),
+    closedNote,
     ...day.notes.map(n => h("div", { class: "note" }, n)),
     day.is_today ? h("div", { class: "note" }, "Today isn't over: drafts are a preview, and work after you accept won't be added.") : null,
     h("div", { class: "toolbar" }, acceptAll, genBtn,
@@ -288,7 +304,7 @@ async function render() {
   if (!day.drafts.length) list.append(h("div", { class: "empty-state" },
     day.exists ? "No drafts for this day." : day.is_future ? "This day hasn't happened yet."
       : "No drafts yet. Generate them from your Claude Code activity and Outlook meetings, or add an entry."));
-  for (const d of day.drafts) list.append(card(day, d));
+  for (const d of day.drafts) list.append(card(day, d, closed));
 
   if (day.not_counted.length) box.append(h("details", { class: "section" },
     h("summary", {}, `Not counted (${day.not_counted.length})`),
@@ -298,7 +314,7 @@ async function render() {
           onclick: e => e.target.closest("details").after(editForm(day, null, n)) }, "Count this")))))));
 
   box.append(h("details", { class: "section", open: day.zoho.length > 0 },
-    h("summary", {}, `Already in Zoho (${day.zoho.length})`),
+    h("summary", {}, `Already in Codemonk One (${day.zoho.length})`),
     day.zoho_error ? h("div", { class: "note" }, day.zoho_error) : null,
     day.zoho.length ? h("table", {}, h("tr", {}, h("th", {}, "Project"), h("th", {}, "Job"), h("th", {}, "Hours"), h("th", {}, "Description")),
       day.zoho.map(z => h("tr", {}, h("td", {}, z.project), h("td", {}, z.job), h("td", {}, z.hours), h("td", {}, z.description))))
@@ -306,20 +322,21 @@ async function render() {
 }
 const toMin = s => { const [a, b] = String(s).split(":").map(Number); return (a || 0) * 60 + (b || 0); };
 
-function card(day, d) {
+function card(day, d, closed) {
   const isOpen = d.status === "pending" || d.status === "failed";
   const sources = Object.entries(d.sources || {}).map(([k, v]) => `${k} ${hhmm(Math.round(v))}`).join(" · ");
   const remaining = d.minutes - (d.zoho_minutes || 0);
   const el = h("div", { class: "card" + (isOpen ? "" : " done") });
   const actions = h("div", { class: "actions" });
   if (isOpen) {
-    const blocked = !d.job_id ? "Pick a job first" : !d.description ? "Add a description first" : null;
+    const blocked = closed ? "This day has closed in Codemonk One" : !d.job_id ? "Pick a job first"
+      : !d.description ? "Add a description first" : null;
     actions.append(
       h("button", { class: "btn primary", disabled: !!blocked, title: blocked,
         onclick: e => withBusy(e.target, "Logging…", async () => {
           const r = await api("POST", `/api/day/${day.date}/draft/${d.id}/accept`);
-          toast(r.status === "submitted" ? `Logged ${hhmm(r.logged_minutes || r.minutes)} to Zoho`
-              : r.status === "in_zoho" ? "Already in Zoho" : `Failed: ${r.error}`);
+          toast(r.status === "submitted" ? `Logged ${hhmm(r.logged_minutes || r.minutes)} to Codemonk One`
+              : r.status === "in_zoho" ? "Already in Codemonk One" : `Failed: ${r.error}`);
           await refresh(); }) },
         d.zoho_minutes && remaining > 0 ? `Accept (log ${hhmm(remaining)})` : "Accept"),
       h("button", { class: "btn", onclick: () => { el.replaceWith(editForm(day, d)); } }, "Edit"),
@@ -341,9 +358,9 @@ function card(day, d) {
     h("div", { class: "meta" }, sources ? h("span", {}, sources) : null,
       d.suggested ? h("span", { class: "chip suggested", title: "Claude suggested this project — check it" },
         d.suggested_minutes < d.minutes ? `includes ${hhmm(d.suggested_minutes)} suggested` : "suggested") : null,
-      d.zoho_minutes ? h("span", {}, `Zoho has ${hhmm(d.zoho_minutes)}`) : null,
-      d.job_closed && isOpen ? h("span", { class: "chip failed", title: "Completed, or outside its dates on this day — Zoho may reject it" },
-        "job closed on this day") : null,
+      d.zoho_minutes ? h("span", {}, `Codemonk One has ${hhmm(d.zoho_minutes)}`) : null,
+      d.job_closed && isOpen && !closed ? h("span", { class: "chip failed",
+        title: "Closed, or not open to you on this day — Codemonk One may reject it" }, "job not open on this day") : null,
       d.edited ? h("span", {}, "edited") : null, d.manual ? h("span", {}, "added by you") : null),
     d.items && d.items.length ? h("ul", { class: "items" }, d.items.map(i => h("li", {}, i))) : null,
     actions].filter(Boolean));
@@ -354,15 +371,16 @@ function editForm(day, d, notCounted) {
   const form = h("form", { class: "card edit" });
   const projSel = h("select", { required: true }), jobSel = h("select", { required: true });
   const hours = h("input", { value: d ? d.hours : notCounted ? hhmm(Math.max(15, Math.round(notCounted.minutes / 15) * 15)) : "01:00",
-                             required: true, pattern: "\\d{1,2}:\\d{2}", inputmode: "numeric", "aria-label": "Hours" });
-  const desc = h("textarea", { maxlength: 300, "aria-label": "Description",
+                             required: true, pattern: "\\d{1,2}:(00|15|30|45)", inputmode: "numeric", "aria-label": "Hours",
+                             title: "HH:MM in 15-minute steps, like 01:30" });
+  const desc = h("textarea", { maxlength: 300, minlength: 5, "aria-label": "Description",
                                placeholder: "What you did, one line" }, d ? d.description : "");
   const save = h("button", { class: "btn primary", type: "submit" }, "Save");
   const showAll = h("input", { type: "checkbox", style: "width:auto" });
   form.append(
     h("div", { class: "summary" }, d ? "Edit entry" : notCounted ? `Count “${notCounted.label}”` : "New entry"),
     h("div", { class: "row" }, h("label", {}, "Project", projSel), h("label", {}, "Job", jobSel), h("label", {}, "Hours (HH:MM)", hours)),
-    h("label", { class: "check" }, showAll, `Show all jobs (also completed or outside their dates on ${shortDate(day.date)})`),
+    h("label", { class: "check" }, showAll, `Show closed jobs too (Codemonk One may reject them on ${shortDate(day.date)})`),
     h("label", {}, "Description", desc),
     h("div", { class: "actions" }, save, h("button", { class: "btn", type: "button", onclick: render }, "Cancel")));
 
@@ -405,13 +423,13 @@ function editForm(day, d, notCounted) {
 
 async function refresh() { await loadDays(); await render(); }
 
-// ── Zoho connection: your own Self Client, set up once ──
+// ── Codemonk One connection: your browser session's cookie ──
 let auth = {};
 async function loadAuth() {
   auth = await api("GET", "/api/auth");
-  document.getElementById("zoho").replaceChildren(!auth.connected ? "" : h("span", {},
-    `Zoho: ${auth.user || "connected"}`,
-    auth.source === "file" ? [" · ", h("button", { class: "link", onclick: disconnectZoho }, "Disconnect")] : null));
+  document.getElementById("account").replaceChildren(!auth.connected ? "" : h("span", {},
+    `Codemonk One: ${auth.user || "connected"}`,
+    auth.source === "file" ? [" · ", h("button", { class: "link", onclick: disconnectOne }, "Disconnect")] : null));
   document.getElementById("connect").hidden = auth.connected;
   document.querySelector("main").hidden = !auth.connected;
   if (!auth.connected) renderConnect();
@@ -419,42 +437,36 @@ async function loadAuth() {
 }
 
 function renderConnect() {
-  const field = (label, attrs) => { const el = h("input", { autocomplete: "off", spellcheck: "false", ...attrs });
-                                    return [h("label", {}, label, el), el]; };
-  const [idLabel, id] = field("Client ID", { required: true, placeholder: "1000.…" });
-  const [secretLabel, secret] = field("Client Secret", { required: true, type: "password" });
-  const [codeLabel, code] = field("Code", { required: true, placeholder: "1000.…" });
-  const [emailLabel, email] = field("Your Zoho email (only if asked)", { type: "email" });
+  const cookie = h("input", { required: true, type: "password", autocomplete: "off", spellcheck: "false",
+                              placeholder: "the value only, or session_token=…" });
   const submit = h("button", { class: "btn primary", type: "submit" }, "Connect");
   const err = h("div", { class: "err", role: "alert" });
-  const copy = h("button", { class: "btn", type: "button", onclick: () =>
-    navigator.clipboard.writeText(auth.scopes).then(() => toast("Scope copied"), () => toast("Select and copy it")) }, "Copy");
   const form = h("form", { class: "edit" },
-    h("div", {}, h("h2", {}, "Connect Zoho"),
-      h("p", {}, "Time is logged as you, through your own Zoho API client. One-time setup, about two minutes; " +
-                 "the keys stay on this computer.")),
+    h("div", {}, h("h2", {}, "Connect Codemonk One"),
+      h("p", {}, "Time is logged as you, with your Codemonk One sign-in. Codemonk One has no API keys, so the app " +
+                 "uses your browser session. It stays on this computer; when it expires, this form asks for a new one.")),
     h("ol", {},
-      h("li", {}, "Open the ", h("a", { href: auth.console_url, target: "_blank", rel: "noopener" }, "Zoho API Console"),
-        " and choose ", h("b", {}, "Self Client"), " (create one if asked). On its ", h("b", {}, "Client Secret"),
-        " tab, copy the Client ID and Client Secret into the fields below."),
-      h("li", {}, "On the ", h("b", {}, "Generate Code"), " tab, paste this scope, choose 10 minutes, type any " +
-        "description and press Create:", h("div", { class: "actions" }, h("code", {}, auth.scopes), copy)),
-      h("li", {}, "Copy the code Zoho shows into the Code field and press Connect.")),
-    idLabel, secretLabel, codeLabel, emailLabel,
+      h("li", {}, "Open ", h("a", { href: auth.url, target: "_blank", rel: "noopener" }, "Codemonk One"),
+        " and sign in with Microsoft."),
+      h("li", {}, "Open the developer tools (", h("b", {}, "⌥⌘I"), " on a Mac, ", h("b", {}, "F12"), " on Windows or Linux), then ",
+        h("b", {}, "Application"), " (Firefox and Safari: ", h("b", {}, "Storage"), ") → ", h("b", {}, "Cookies"), " → ",
+        h("code", {}, auth.url), "."),
+      h("li", {}, "Copy the value of ", h("code", {}, auth.cookie_name), ", paste it below and press Connect. " +
+        "Treat it like a password: it signs in as you.")),
+    h("label", {}, auth.cookie_name, cookie),
     h("div", { class: "actions" }, submit), err);
   form.addEventListener("submit", e => { e.preventDefault(); err.textContent = "";
     withBusy(submit, "Connecting…", async () => {
       try {
-        const r = await api("POST", "/api/auth/connect",
-          { client_id: id.value, client_secret: secret.value, code: code.value, email: email.value });
+        const r = await api("POST", "/api/auth/connect", { cookie: cookie.value });
         toast(`Connected as ${r.user}`); await start();
       } catch (e) { err.textContent = e.message; }
     }); });
   document.getElementById("connect").replaceChildren(form);
 }
 
-async function disconnectZoho() {
-  if (!confirm("Disconnect Zoho? Your drafts stay. To connect again you'll need a new code from your Self Client.")) return;
+async function disconnectOne() {
+  if (!confirm("Disconnect Codemonk One? Your drafts stay. To connect again, paste a new session cookie.")) return;
   try { await api("POST", "/api/auth/disconnect"); await start(); } catch (e) { toast(e.message); }
 }
 

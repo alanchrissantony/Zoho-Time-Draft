@@ -25,7 +25,7 @@ from pathlib import Path
 from . import oscompat
 from . import one_api as one
 from .constants import (APP_URL, BACKLOG_DAYS, DAY_MINUTES, DAYS_FILE, DRAFTS_DIR, ERROR_CHARS, GAP_MIN,
-                       GEN_LOCK, GEN_LOCK_STALE, MARKS, MAX_PROMPTS, MISSED_WINDOW, NOTE_CHARS, OPEN,
+                       GEN_LOCK, GEN_LOCK_STALE, MARKS, MAX_PROMPTS, MISSED_WINDOW, NOTE_CHARS, ONE_STEP_MIN, OPEN,
                        PROMPT_FILE, ROUND_MIN, RUN_LOG, TAIL_MIN, TIMELOG_DIR)
 from .sources import (CLAUDE_ERRORS, day_bounds, git_commits, load_activity, load_mapping, outlook_meetings,
                      run_claude)
@@ -461,6 +461,8 @@ def _form(catalog: list[dict], fields: dict) -> tuple[dict, dict, int]:
     minutes = parse_hhmm(fields.get("hours", ""))
     if minutes <= 0:
         raise ValueError("Hours must be more than 0")
+    if minutes % ONE_STEP_MIN:
+        raise ValueError(f"Use {ONE_STEP_MIN}-minute steps, like 01:15 or 01:30 (Codemonk One only takes those)")
     return project, job, minutes
 
 

@@ -1107,9 +1107,31 @@ class SubmitToOneTest(unittest.TestCase):
         d, _ = self.run_submit(result={"success": False, "log_id": None, "error": "Too short", "code": 422})
         self.assertEqual(d["error"], "Too short")
 
+    def test_edits_use_15_minute_steps(self):
+        fields = {"project_id": "p1", "job_id": "j1", "description": "Built the importer"}
+        self.assertRaisesRegex(ValueError, "15-minute", dr.edit_draft, DAY, self.draft["id"],
+                               {**fields, "hours": "00:20"}, CATALOG)
+        self.assertEqual(dr.edit_draft(DAY, self.draft["id"], {**fields, "hours": "01:45"}, CATALOG)["minutes"], 105)
+
 
 @unittest.skipUnless(__import__("importlib").util.find_spec("httpx"), "needs httpx (uv sync --group dev)")
 class OneRoutesTest(unittest.TestCase):
+    def test_day_says_whether_it_can_be_logged(self):
+        from unittest import mock
+        from starlette.testclient import TestClient
+        from zoho_timelog import review_app
+        one = review_app.one
+        client = TestClient(review_app.make_app(8765), base_url="http://127.0.0.1:8765")
+        with mock.patch.object(one, "token", return_value="tok"), \
+                mock.patch.object(dr, "load_day", return_value=None), \
+                mock.patch.object(one, "fetch_existing_logs", return_value=[]), \
+                mock.patch.object(one, "catalog", return_value=CATALOG), \
+                mock.patch.object(one, "day_status", return_value={"loggable": False, "requestable": True,
+                                                                   "closes": None, "kind": "missed"}):
+            day = client.get("/api/day/2026-10-20").json()
+        self.assertEqual((day["loggable"], day["requestable"], day["day_kind"]), (False, True, "missed"))
+        self.assertEqual(day["request_url"], "https://one.codemonk.io/timesheet?request=2026-10-20")
+
     def test_auth_routes(self):
         from unittest import mock
         from starlette.testclient import TestClient
